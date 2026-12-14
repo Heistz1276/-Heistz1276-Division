@@ -1,9 +1,9 @@
-"""Piro: universal role-based division MVP tracker (single file).
+"""Division: universal role-based division MVP tracker (single file).
 
 Needs: discord.py >= 2.6 (Components V2) and python-dotenv.
 
 Everything lives in this one file: MVP logs, the division leaderboard, the slash commands and the
-hourly backups. The art data is further down, in the ASSETS section.
+raid-triggered backups. The art data is further down, in the ASSETS section.
 
 URA-only configuration is read from .env. Live ticket tracking has been removed.
 """
@@ -32,7 +32,7 @@ load_dotenv(Path(__file__).resolve().parent / ".env", override=False)
 # Built-in URA defaults. Railway does not upload .env, so these keep the bot working with only
 # DISCORD_TOKEN set. Anything you set as a Railway variable (or in .env) still wins.
 URA_DEFAULTS = {
-    "BOT_NAME": "URA | DIV",
+    "BOT_NAME": "Division",
     "GUILD_ID": "1507237602091208714",
     "OWNER_ID": "1455426573741330495",
     "MVP_CHANNEL_IDS": "1524379574585000006",
@@ -67,7 +67,7 @@ def env_int(name: str, default: int = 0) -> int:
 # ----------------------------------------------------------------------------
 # Fixed URA configuration from .env.
 # ----------------------------------------------------------------------------
-BOT_NAME = os.getenv("BOT_NAME", "URA | DIV")
+BOT_NAME = os.getenv("BOT_NAME", "Division")
 TOKEN = os.getenv("DISCORD_TOKEN", "")
 GUILD_ID = env_int("GUILD_ID")
 OWNER_ID = env_int("OWNER_ID")
@@ -80,17 +80,28 @@ SOURCE_IDS = env_ids("MVP_CHANNEL_IDS")
 MVP_CHANNEL_ID = sorted(SOURCE_IDS)[0] if SOURCE_IDS else 0
 
 RAID_START_NUMBER = env_int("RAID_START_NUMBER", 1)
-VERSION = "5.4-ura-single-file"
+VERSION = "5.5-division-persistent"
 SETUP_CATEGORY_ID = env_int("SETUP_CATEGORY_ID", 1565732366595657769)  # /setup auto build puts channels here
 ENV_DEFAULTS = {"log": LOG_ID, "leaderboard": LEADERBOARD_ID, "results": MVP_RESULTS_ID,
                 "source": MVP_CHANNEL_ID}
 _script_dir = Path(__file__).resolve().parent
 # Railway sets RAILWAY_VOLUME_MOUNT_PATH when a volume is attached. Data there survives redeploys.
 _data_dir = Path(os.getenv("PIRO_DATA_DIR") or os.getenv("RAILWAY_VOLUME_MOUNT_PATH") or _script_dir)
-_db = Path(os.getenv("PIRO_DB_PATH") or "piro_main.sqlite3")
-DB_PATH = str(_db if _db.is_absolute() else _data_dir / _db)
+_db = Path(os.getenv("PIRO_DB_PATH") or "Division.sqlite3")
+_db_path = _db if _db.is_absolute() else _data_dir / _db
+_db_path.parent.mkdir(parents=True, exist_ok=True)
+_seed_db = _script_dir / "Division.sqlite3"
+if not _db_path.exists() and _seed_db.is_file() and _seed_db.resolve() != _db_path.resolve():
+    _seed = sqlite3.connect(f"file:{_seed_db}?mode=ro", uri=True)
+    _target = sqlite3.connect(_db_path)
+    try:
+        _seed.backup(_target)
+    finally:
+        _target.close()
+        _seed.close()
+DB_PATH = str(_db_path)
 BACKUP_DIR = Path(os.getenv("PIRO_BACKUP_DIR") or str(_data_dir / "backups"))
-KEEP_BACKUPS = 48
+KEEP_BACKUPS = 200
 BADGE_DIR = Path(os.getenv("PIRO_BADGE_DIR", str(_script_dir / "badges")))
 
 DEFAULT_DIVISION_ROLES = {d: 0 for d in range(1, 6)}
@@ -173,14 +184,13 @@ def cfg_set(guild_id: int, key: str, value: int) -> None:
 
 
 def apply_config(guild_id: int) -> None:
-    """Use the fixed URA routing from .env; stale setup overrides are intentionally ignored."""
+    """Load this server's saved channel routes, falling back to the deployment defaults."""
     global LOG_ID, LEADERBOARD_ID, MVP_RESULTS_ID, SOURCE_IDS, MVP_CHANNEL_ID
-    if not GUILD_ID or guild_id != GUILD_ID:
-        return
-    LOG_ID = env_int("LOG_CHANNEL_ID")
-    LEADERBOARD_ID = env_int("LEADERBOARD_CHANNEL_ID")
-    MVP_RESULTS_ID = env_int("RAID_UPDATE_CHANNEL_ID", env_int("DIVISION_UPDATES_CHANNEL_ID"))
-    SOURCE_IDS = env_ids("MVP_CHANNEL_IDS")
+    LOG_ID = cfg_get(guild_id, "log") or env_int("LOG_CHANNEL_ID")
+    LEADERBOARD_ID = cfg_get(guild_id, "leaderboard") or env_int("LEADERBOARD_CHANNEL_ID")
+    MVP_RESULTS_ID = cfg_get(guild_id, "results") or env_int("RAID_UPDATE_CHANNEL_ID", env_int("DIVISION_UPDATES_CHANNEL_ID"))
+    saved_source = cfg_get(guild_id, "source")
+    SOURCE_IDS = {saved_source} if saved_source else env_ids("MVP_CHANNEL_IDS")
     MVP_CHANNEL_ID = sorted(SOURCE_IDS)[0] if SOURCE_IDS else 0
 
 
@@ -198,11 +208,8 @@ class GuardedTree(app_commands.CommandTree):
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         cmd = interaction.command
         root = cmd.root_parent.name if cmd is not None and cmd.root_parent else getattr(cmd, "name", "")
-        if root in DIV_LB_COMMANDS or root in ANYWHERE_COMMANDS:
-            return True
-        if not GUILD_ID or interaction.guild_id != GUILD_ID:
-            raise app_commands.CheckFailure("wrong_server")
-        apply_config(interaction.guild_id)
+        if interaction.guild_id is not None:
+            apply_config(interaction.guild_id)
         return True
 
 
@@ -3593,6 +3600,8 @@ def raider_signature(raiders: list[dict]):
 
 
 async def process_mvp(message: discord.Message, *, force: bool = False, publish: bool = True) -> str:
+    if message.guild is not None:
+        apply_config(message.guild.id)
     if not source_message(message) or not is_mvp_post(message):
         return "ignored"
     async with PROCESS_LOCK:
@@ -3650,6 +3659,12 @@ async def process_mvp(message: discord.Message, *, force: bool = False, publish:
             db.execute("UPDATE raid_results SET update_ref=?,log_ref=? WHERE message_id=?",
                        (update_ref, log_ref, ids[1]))
             db.commit()
+        if status in {"new", "updated"}:
+            try:
+                await send_backup_dm(f"raid #{raid_number:04d}")
+            except Exception as exc:
+                print(f"[backup] raid #{raid_number} backup failed: {exc!r}")
+            await cloud_flush()
         return status
 
 
@@ -3814,7 +3829,7 @@ def register_saved_views(guild: discord.Guild) -> None:
 # ----------------------------------------------------------------------------
 
 
-# BACKUPS (hourly DM to the owner + rolling copies on disk)
+# BACKUPS (raid-triggered DM to the owner + rolling copies on disk)
 # ----------------------------------------------------------------------------
 def make_backup() -> tuple[Path, Path, str, int]:
     BACKUP_DIR.mkdir(parents=True, exist_ok=True)
@@ -3853,7 +3868,7 @@ def make_backup() -> tuple[Path, Path, str, int]:
     return sqlite_path, json_path, integrity, len(raids)
 
 
-async def send_backup_dm(reason: str = "hourly") -> str:
+async def send_backup_dm(reason: str = "manual") -> str:
     try:
         sqlite_path, json_path, integrity, count = make_backup()
     except Exception as exc:
@@ -3877,26 +3892,13 @@ async def send_backup_dm(reason: str = "hourly") -> str:
         return f"Backup saved on the server, but the DM failed: {exc!r}"
 
 
-@tasks.loop(hours=1)
-async def hourly_backup():
-    last = get_setting("last_backup_ts")
-    if last and time.time() - int(last) < 50 * 60:
-        return
-    await send_backup_dm("hourly")
-
-
-@hourly_backup.before_loop
-async def _before_hourly_backup():
-    await bot.wait_until_ready()
-
-
 # ----------------------------------------------------------------------------
 
 
 # SETUP (/setup + when the bot joins a server)
 # ----------------------------------------------------------------------------
 def can_setup(user) -> bool:
-    return True      # every command and its buttons can be used by everyone
+    return user.id == OWNER_ID or getattr(user.guild_permissions, "manage_guild", False)
 
 
 def setup_embed(guild: discord.Guild) -> discord.Embed:
@@ -3925,7 +3927,7 @@ async def make_text(guild: discord.Guild, category: discord.CategoryChannel, nam
 async def auto_build(guild: discord.Guild) -> str:
     category = guild.get_channel(SETUP_CATEGORY_ID)
     if not isinstance(category, discord.CategoryChannel):
-        category = await guild.create_category("URA | DIV", reason=f"{BOT_NAME} auto build")
+        category = await guild.create_category(BOT_NAME.lower().replace(" ", "-"), reason=f"{BOT_NAME} auto build")
     source = await make_text(guild, category, "raid-mvps", "Raid MVP logs from the MVP bot are posted here.", False)
     logs = await make_text(guild, category, "division-logs", "One post per MVP log.", True)
     results = await make_text(guild, category, "mvp-results", "One Division MVP result card per raid.", True)
@@ -4222,10 +4224,9 @@ async def sync_global_commands() -> None:
 
 
 async def sync_commands(guild: discord.Guild) -> None:
-    """Everything else is registered for the URA server only."""
-    target = discord.Object(id=guild.id)
-    synced = await bot.tree.sync(guild=target)
-    print(f"Synced {len(synced)} slash commands to {guild.name}")
+    """Slash commands are global so they are available in every server."""
+    synced = await bot.tree.sync()
+    print(f"Synced {len(synced)} global slash commands for {guild.name}")
 
 
 async def prepare_guild(guild: discord.Guild) -> None:
@@ -4265,15 +4266,11 @@ async def on_ready():
         print("[startup] add_view failed:")
         traceback.print_exc()
     await safe_step("global command sync", sync_global_commands())
-    guilds = [bot.get_guild(GUILD_ID)] if GUILD_ID else list(bot.guilds)
-    if GUILD_ID and guilds == [None]:
-        print(f"[startup] The bot is not in server {GUILD_ID}. Invite it there, then restart.")
+    guilds = list(bot.guilds)
     for guild in guilds:
         if guild is not None:
             await prepare_guild(guild)      # syncs slash commands first
     await safe_step("app emojis", ensure_app_emojis())
-    if not hourly_backup.is_running():
-        hourly_backup.start()
     if CLOUD_ON and not cloud_sync_loop.is_running():
         cloud_sync_loop.start()
     print("Startup finished. Commands are ready.")
@@ -4321,11 +4318,15 @@ async def on_raw_message_edit(payload: discord.RawMessageUpdateEvent):
 
 # SLASH COMMANDS: TRUST + SETUP (everyone)
 # ----------------------------------------------------------------------------
+async def owner_only(interaction: discord.Interaction) -> bool:
+    return interaction.user.id == OWNER_ID
+
 trust_group = app_commands.Group(name="trust", description="Choose who may use the bot's commands", guild_only=True)
 
 
 @trust_group.command(name="add", description="Add a user to the trusted list (everyone can use every command now)")
 @app_commands.describe(user="User to trust")
+@app_commands.check(owner_only)
 async def trust_add(interaction: discord.Interaction, user: discord.User):
     if user.bot or user.id == OWNER_ID:
         await interaction.response.send_message(embed=make_embed(
@@ -4340,6 +4341,7 @@ async def trust_add(interaction: discord.Interaction, user: discord.User):
 
 @trust_group.command(name="remove", description="Stop a user from using the bot's commands")
 @app_commands.describe(user="User to remove")
+@app_commands.check(owner_only)
 async def trust_remove(interaction: discord.Interaction, user: discord.User):
     cur = db.execute("DELETE FROM trusted WHERE user_id=?", (user.id,))
     db.commit()
@@ -4350,6 +4352,7 @@ async def trust_remove(interaction: discord.Interaction, user: discord.User):
 
 
 @trust_group.command(name="list", description="Show every trusted user")
+@app_commands.check(owner_only)
 async def trust_list(interaction: discord.Interaction):
     ids = [r["user_id"] for r in db.execute("SELECT user_id FROM trusted")]
     text = "\n".join(f"<@{i}>" for i in ids) if ids else "No trusted users yet."
@@ -4363,6 +4366,9 @@ bot.tree.add_command(trust_group)
 @bot.tree.command(name="setup", description="Auto build the channels or choose your own")
 @app_commands.guild_only()
 async def setup_command(interaction: discord.Interaction):
+    if not can_setup(interaction.user):
+        await interaction.response.send_message("Only the owner or someone with Manage Server can do this.", ephemeral=True)
+        return
     await interaction.response.send_message(embed=setup_embed(interaction.guild), view=SetupView(), ephemeral=True)
 
 
@@ -4397,7 +4403,7 @@ async def help_command(interaction: discord.Interaction):
         "`/setup` - auto build the channels or choose your own\n"
         "`/trust add` `/trust remove` `/trust list` - keep a trusted list (everyone can use every command now)\n"
         "`/sync` - re-sync the slash commands so they show up\n"
-        "`/backup` - DM the owner a database backup now (one is also sent every hour)\n"
+        "`/backup` - DM the owner a database backup now (automatic after each saved raid)\n"
         "`/restore` - restore the database from a backup `.sqlite3` file\n"
         "**Edit** button on a division log - add or remove raiders"))
     await interaction.response.send_message(embed=embed, ephemeral=True)
@@ -4659,6 +4665,7 @@ async def test_command(interaction: discord.Interaction):
 @bot.tree.command(name="recount", description="Re-read MVP logs and fix the counts")
 @app_commands.describe(number="Raid number to recount (leave empty to recount every saved raid)")
 @app_commands.guild_only()
+@app_commands.check(owner_only)
 async def recount_command(interaction: discord.Interaction, number: int | None = None):
     await interaction.response.defer(ephemeral=True, thinking=True)
     if number is not None:
@@ -4688,6 +4695,7 @@ async def recount_command(interaction: discord.Interaction, number: int | None =
 
 @bot.tree.command(name="rebuild", description="Rebuild MVP scores from the configured MVP channel history")
 @app_commands.guild_only()
+@app_commands.check(owner_only)
 async def rebuild_command(interaction: discord.Interaction):
     await interaction.response.defer(ephemeral=True, thinking=True)
     scanned = saved = skipped = inaccessible = 0
@@ -4727,6 +4735,7 @@ async def rebuild_command(interaction: discord.Interaction):
 @bot.tree.command(name="addraid", description="Record an MVP log that the bot missed")
 @app_commands.describe(message="Message link or ID of the MVP log")
 @app_commands.guild_only()
+@app_commands.check(owner_only)
 async def addraid_command(interaction: discord.Interaction, message: str):
     await interaction.response.defer(ephemeral=True, thinking=True)
     ids = re.findall(r"\d{15,21}", message)
@@ -4749,6 +4758,7 @@ async def addraid_command(interaction: discord.Interaction, message: str):
 @bot.tree.command(name="deleteraid", description="Remove a recorded raid and its log")
 @app_commands.describe(number="Raid number to remove")
 @app_commands.guild_only()
+@app_commands.check(owner_only)
 async def deleteraid_command(interaction: discord.Interaction, number: int):
     await interaction.response.defer(ephemeral=True, thinking=True)
     row = db.execute("SELECT * FROM raid_results WHERE guild_id=? AND raid_number=?", (interaction.guild_id, number)).fetchone()
@@ -4781,6 +4791,7 @@ async def preview_command(interaction: discord.Interaction, d1: app_commands.Ran
 
 
 @bot.tree.command(name="backup", description="Send a database backup to the owner's DMs now")
+@app_commands.check(owner_only)
 async def backup_command(interaction: discord.Interaction):
     await interaction.response.defer(ephemeral=True, thinking=True)
     text = await send_backup_dm("manual")
@@ -4790,6 +4801,7 @@ async def backup_command(interaction: discord.Interaction):
 @bot.tree.command(name="restore", description="Restore the database from a backup .sqlite3 file")
 @app_commands.describe(file="A urdiv_*.sqlite3 backup file from your DMs")
 @app_commands.guild_only()
+@app_commands.check(owner_only)
 async def restore_command(interaction: discord.Interaction, file: discord.Attachment):
     await interaction.response.defer(ephemeral=True, thinking=True)
     if file.size > 25 * 1024 * 1024 or not file.filename.lower().endswith((".sqlite3", ".sqlite", ".db")):
@@ -4830,7 +4842,7 @@ async def restore_command(interaction: discord.Interaction, file: discord.Attach
             pass
 
 
-@bot.tree.command(name="ping", description="Show Piro latency and server stats")
+@bot.tree.command(name="ping", description="Show Division latency and server stats")
 async def ping_command(interaction: discord.Interaction):
     seconds = int(time.time() - START_TIME)
     days, rem = divmod(seconds, 86400)
@@ -4876,12 +4888,8 @@ async def sync_command(interaction: discord.Interaction):
 
 @bot.tree.error
 async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
-    if isinstance(error, app_commands.CheckFailure) and str(error) == "wrong_server":
-        embed = make_embed("Wrong server", f"This bot's raid data is set up for one server (ID `{GUILD_ID}`). "
-                           "If this is the right server, set GUILD_ID to this server's ID in the host's environment variables.",
-                           0xED4245)
-    elif isinstance(error, app_commands.CheckFailure):
-        embed = make_embed("Not allowed", "Only the owner and trusted users can use this command.", 0xED4245)
+    if isinstance(error, app_commands.CheckFailure):
+        embed = make_embed("Not allowed", "Only the configured owner can use this command.", 0xED4245)
     else:
         embed = make_embed(f"{BOT_NAME} command error", "The command failed. Check the bot console for details.", 0xED4245)
         print(f"Slash command error: {error!r}")
